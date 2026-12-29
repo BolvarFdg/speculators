@@ -38,10 +38,25 @@ if [[ -d "./speculators" && ! -f "./speculators/__init__.py" ]]; then
 fi
 
 # ===== Platform env vars =====
-MASTER_ADDR="${VC_WORKER_HOSTS%%,*}"   # first host if comma-separated
+if [[ -n "${VC_WORKER_HOSTS:-}" ]]; then
+    # 分支 A：存在 VC_WORKER_HOSTS（逗号分隔的主机列表）
+    MASTER_ADDR="${VC_WORKER_HOSTS%%,*}"   # 取第一个 host 作为 master
+    NNODES="${MA_NUM_HOSTS:?MA_NUM_HOSTS not set}"
+    NODE_RANK="${VC_TASK_INDEX:?VC_TASK_INDEX not set}"
+else
+    # 分支 B：ModelArts / PyTorchJob 模式
+    MASTER_ADDR="${PET_MASTER_ADDR:-${MASTER_ADDR:-127.0.0.1}}"
+    NNODES="${PET_NNODES:-1}"
+    NODE_RANK="${PET_NODE_RANK:-0}"
+fi
 MASTER_PORT="38888"
-NNODES="$MA_NUM_HOSTS"
-NODE_RANK="$VC_TASK_INDEX"
+
+LOCAL_RANK="${LOCAL_RANK:-${PET_LOCAL_RANK:-0}}"
+if [[ "$LOCAL_RANK" -ne 0 ]]; then
+    echo "=== [$NODE_RANK] torchrun worker LOCAL_RANK=$LOCAL_RANK: node pipeline runs on local rank 0, exiting"
+    exit 0
+fi
+
 PORT="${PORT:-8000}"
 BARRIER_TIMEOUT="${BARRIER_TIMEOUT:-259200}"   # 72h max wait at any barrier
 
@@ -209,13 +224,20 @@ fi
 stop_plain_server
 
 if [[ "$NODE_RANK" -eq 0 ]]; then
-    echo "=== [0] waiting for all $NNODES shards before merge ==="
-    for i in $(seq 0 $((NNODES - 1))); do
-        wait_for "$WORK_DIR/.render_done_$i" "shard $i render"
-    done
-    echo "=== [0] merging $NNODES shards ==="
-    python3 "$MERGE_PY" --work-dir "$WORK_DIR" --shard-count "$NNODES"
-    touch "$WORK_DIR/.data_ready"
+    if [[ -f "$WORK_DIR/.data_ready" ]]; then
+        # Already merged by an earlier submission. Re-merging is not just
+        # redundant: the shards carry the shard_count that produced them, so a
+        # node-count change (e.g. 8 -> 4) makes merge_prepared.py reject them.
+        echo "=== [0] .data_ready exists; keeping the existing merge, skipping"
+    else
+        echo "=== [0] waiting for all $NNODES shards before merge ==="
+        for i in $(seq 0 $((NNODES - 1))); do
+            wait_for "$WORK_DIR/.render_done_$i" "shard $i render"
+        done
+        echo "=== [0] merging $NNODES shards ==="
+        python3 "$MERGE_PY" --work-dir "$WORK_DIR" --shard-count "$NNODES"
+        touch "$WORK_DIR/.data_ready"
+    fi
 else
     echo "=== [$NODE_RANK] waiting for rank 0 merge ==="
     wait_for "$WORK_DIR/.data_ready" "data_ready flag"
